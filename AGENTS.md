@@ -19,6 +19,7 @@ Running it by hand inside WSL (`cd ~/sample-analyzer`):
 ```bash
 .venv/bin/sa library --root /mnt/j/Wav                 # stage 1, every pack without metadata.json
 .venv/bin/sa pack "/mnt/j/Wav/Some Pack" --root /mnt/j/Wav   # stage 1, one pack (always redone)
+.venv/bin/sa library --root /mnt/j/Wav --stage2         # stage 1, then stage 2 (run in .venv-s2 as a child process)
 .venv-s2/bin/python -m sa.ml.stage2 --root /mnt/j/Wav   # stage 2, every pack whose metadata.json lacks stage 2
 .venv-s2/bin/python -m sa.ml.stage2 --only "Some Pack" --redo
 .venv/bin/sa file "/mnt/j/Wav/Some Pack/kick.wav"       # print one file's stage-1 record (debugging)
@@ -71,7 +72,7 @@ J:\Wav\<pack>\...audio...          (library root; every top-level folder is a "p
 
 | File | Role |
 |---|---|
-| `sa/cli.py` | `sa pack | library | file` (stage 1) |
+| `sa/cli.py` | `sa pack | library | file` (stage 1); `--stage2` then starts `.venv-s2/bin/python -m sa.ml.stage2` for the same packs |
 | `sa/pack.py` | `PackRunner`: file discovery, worker pool, CLAP batches on GPU, category decision, duplicates, MIDI linking, writes `metadata.json` atomically |
 | `sa/worker.py` | Per-file DSP analysis (runs in 16 spawned processes) |
 | `sa/dsp.py` | Signal analysis: loudness, envelope, timbre, tempo, key, pitch, loop checks |
@@ -172,8 +173,11 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
 
 ## Known issues and ideas
 
-- `sa pack/library --stage2` calls stage 2 from the stage-1 env, which lacks the stage-2 packages. Use
-  `python -m sa.ml.stage2` from `.venv-s2` (or `SampleIndex run --stage2`) instead; the flag should be removed.
+- MP3 isn't analyzed (`AUDIO_EXT` is WAV/AIFF/RX2): 5 packs are MP3-only and have 0 samples in the index
+  (Great Speeches Of The 20th Century, John Bonham Outtakes, SFX - BBC Sound Effects #10 - Communications,
+  StarTrek_SFX, Warner Bros. SoundFX; 648 MP3s in all).
+- Packs analyzed before `MAX_ANALYSIS_S` went from 300 s to 120 s still have 300 s results for long files;
+  redoing such a pack changes onset counts, md5 (of the analyzed part), CLAP window etc. for those files.
 - One EffNet batch failed in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2)),
   probably an odd channel/patch shape; not investigated.
 - Genre from the audio model agrees with genre from names only rarely (1,558 of 22,703 samples that had both);
