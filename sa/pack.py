@@ -22,7 +22,7 @@ from .music import camelot, keys_related
 from .names import FAMILY
 from .worker import GENERIC, analyze_file, sample_id
 
-AUDIO_EXT = {".wav", ".wave", ".aif", ".aiff", ".aifc", ".rx2"}
+AUDIO_EXT = {".wav", ".wave", ".aif", ".aiff", ".aifc", ".rx2", ".mp3"}
 ANALYSIS_DIR = "_analysis"
 OLD_META = "meta.json"
 NEW_META = "metadata.json"

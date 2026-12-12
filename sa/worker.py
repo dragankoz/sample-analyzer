@@ -25,6 +25,7 @@ from .names import FAMILY, parse_names
 FX_ONESHOT = {"riser", "downlifter", "impact", "sweep"}
 CLAP_SR = 48000
 CLAP_MAX_S = 10.0
+LOSSY_EXT = {".mp3"}
 MAX_ANALYSIS_S = 120.0  # long field recordings: the first 2 minutes (300 s ran WSL out of memory with 16 workers)
 GENERIC = {"drums", "melodic", "synth", "fx"}
 
@@ -93,6 +94,10 @@ def _analyze(path: Path, rel_path: str, audio_path: Path | None, rex: dict | Non
     review: list[dict] = []
     st = path.stat()
     rec["file"] = {"format": path.suffix.lower().lstrip("."), "size_bytes": st.st_size, "mtime": int(st.st_mtime)}
+    if path.suffix.lower() in LOSSY_EXT:
+        # Decoded by libsndfile (mpg123). The encoder adds a few ms of padding, and most encoders low-pass
+        # around 16-20 kHz, so leading silence, loop-point and bandwidth values reflect the encoding.
+        rec["file"]["lossy"] = True
 
     names = parse_names(parts)
     chunks = parse_chunks(path) if audio_path is None else {}

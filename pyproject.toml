@@ -1,7 +1,7 @@
 [project]
 name = "sample-analyzer"
 version = "0.1.0"
-description = "Analyzes a sample library (WAV/AIFF/RX2) into per-pack metadata.json files for a searchable index."
+description = "Analyzes a sample library (WAV/AIFF/RX2/MP3) into per-pack metadata.json files for a searchable index."
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "numpy",

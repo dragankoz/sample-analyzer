@@ -90,6 +90,7 @@ J:\Wav\<pack>\...audio...          (library root; every top-level folder is a "p
 ## Adding new samples / re-indexing
 
 1. Put each new pack in its own **top-level folder** under `J:\Wav` (subfolders inside it are fine).
+   Analyzed formats: `.wav .wave .aif .aiff .aifc .rx2 .mp3` (`AUDIO_EXT` in `sa/pack.py`); anything else is ignored.
    Folders starting with `.` and `_analysis` are ignored; `__MACOSX` and `._*` files are skipped.
 2. On Windows: `SampleIndex.exe run --stage2`. Packs that already have `metadata.json` are skipped by
    stage 1, packs that already list stage 2 are skipped by stage 2, and the index is rebuilt from scratch
@@ -173,9 +174,10 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
 
 ## Known issues and ideas
 
-- MP3 isn't analyzed (`AUDIO_EXT` is WAV/AIFF/RX2): 5 packs are MP3-only and have 0 samples in the index
-  (Great Speeches Of The 20th Century, John Bonham Outtakes, SFX - BBC Sound Effects #10 - Communications,
-  StarTrek_SFX, Warner Bros. SoundFX; 648 MP3s in all).
+- MP3 is decoded by libsndfile (mpg123) in both environments. MP3 records have `file.lossy: true` and
+  `bit_depth: "lossy"`; encoder padding adds a few ms of leading silence and most encoders low-pass the top end,
+  so silence/loop-point/bandwidth values describe the encoding. ID3 tags are not read (an idea: use title/genre).
+  Other formats (FLAC, OGG, M4A) are not in `AUDIO_EXT` yet; FLAC/OGG would only need adding there.
 - Packs analyzed before `MAX_ANALYSIS_S` went from 300 s to 120 s still have 300 s results for long files;
   redoing such a pack changes onset counts, md5 (of the analyzed part), CLAP window etc. for those files.
 - One EffNet batch failed in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2)),

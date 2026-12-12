@@ -135,7 +135,9 @@ def technical(x: np.ndarray, sr: int, subtype: str) -> dict:
 
 def _bit_depth(subtype: str) -> int | str | None:
     return {"PCM_S8": 8, "PCM_U8": 8, "PCM_16": 16, "PCM_24": 24, "PCM_32": 32, "FLOAT": "32f", "DOUBLE": "64f",
-            "ALAW": 8, "ULAW": 8, "IMA_ADPCM": 4, "MS_ADPCM": 4}.get(subtype, subtype)
+            "ALAW": 8, "ULAW": 8, "IMA_ADPCM": 4, "MS_ADPCM": 4,
+            # Lossy: decoded to float, no fixed bit depth.
+            "MPEG_LAYER_I": "lossy", "MPEG_LAYER_II": "lossy", "MPEG_LAYER_III": "lossy"}.get(subtype, subtype)
 
 
 def bandwidth(m: np.ndarray, sr: int) -> dict:
