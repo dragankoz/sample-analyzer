@@ -3,7 +3,9 @@
   * Discogs-EffNet (ONNX, GPU): 1280-d embedding for every sample; Discogs genre/style, MTG-Jamendo
     mood/theme and instruments for loops (and long one-shots for mood/instruments).
   * MERT-v1-95M (GPU): 768-d music embedding for every sample.
-  * Whisper large-v3-turbo (GPU): words + language for vocal samples.
+  * Whisper large-v3-turbo (GPU): words + language for vocal samples. It also probes samples of 3 s or more whose
+    category came from CLAP, not names: clear speech (old recordings CLAP takes for brass, film quotes) is relabeled
+    as a spoken vocal one-shot, and its tempo, key and transcribed MIDI are dropped (see _relabel_speech).
   * Basic Pitch (ONNX): MIDI transcription of melodic, bass and vocal loops and chordal one-shots,
     with a key estimate from the notes that is cross-checked against the decided key.
   * ADTOF (GPU): drum MIDI + a one-bar 16th-step pattern for drum loops.
@@ -18,6 +20,7 @@ Run: .venv-s2/bin/python -m sa.ml.stage2 [--root /mnt/j/Wav] [--only PACK ...] [
 from __future__ import annotations
 
 import argparse
+import copy
 import datetime as dt
 import json
 import os
@@ -36,7 +39,7 @@ import soxr
 
 from ..fields import F
 from ..music import camelot, keys_related
-from ..pack import ANALYSIS_DIR, NEW_META, log, write_json_atomic
+from ..pack import ANALYSIS_DIR, NEW_META, log, summarize, write_json_atomic
 from . import effnet as eff
 from .mert_embed import MAX_S as MERT_MAX_S
 from .mert_embed import SR as MERT_SR
@@ -49,6 +52,24 @@ DRUM_LOOP_CATS = {"drums", "percussion", "hihat", "kick", "snare", "clap", "cymb
 STAGE2_FIELDS = [("ml", "effnet_embedding"), ("ml", "mert_embedding"), ("ml", "genre"), ("ml", "mood_theme"),
                  ("ml", "instruments"), ("vocal", "lyrics"), ("pitch", "transcription"),
                  ("pitch", "key_from_transcription"), ("loop", "drum_transcription")]
+
+# Speech probe. Thresholds from a dry run: real speech gave 16-83 words at confidence 0.89-0.99; the false hits
+# (subtitle credits, "We'll be right back.") had 2-7 words.
+NAME_SOURCES = ("filename", "folder", "pack")
+PROBE_MIN_S = 3.0
+SPEECH_MIN_WORDS = 10
+SPEECH_MIN_CONF = 0.75
+SPEECH_MIN_WPS = 0.4
+
+
+def _from_names(fld: dict | None) -> bool:
+    return bool(fld) and str(fld.get("source", "")).startswith(NAME_SOURCES)
+
+
+def is_speech(t: dict, clip_s: float) -> bool:
+    return (t["has_words"] and t["words"] >= SPEECH_MIN_WORDS and t["confidence"] >= SPEECH_MIN_CONF
+            and t["words"] / max(clip_s, 1e-6) >= SPEECH_MIN_WPS)
+
 
 MODELS = {
     "effnet": "essentia discogs-effnet-bsdynamic-1 (onnx) + mtg_jamendo_moodtheme/instrument heads",
@@ -160,7 +181,8 @@ class Stage2:
 
         review = [{"id": r["id"], "path": r["path"], **item} for r in data["samples"] for item in r.get("review", [])]
         data["review_queue"] = review
-        data["summary"]["review_items"] = len(review)
+        # Recount: the speech probe may have changed categories, types, tempos and keys.
+        data["summary"] = summarize(data["samples"])
         data["summary"]["stage2"] = self._summary(recs, counts, failures)
         data["stages_completed"] = sorted(set(data.get("stages_completed", [1])) | {2})
         data.setdefault("models", {}).update(MODELS)
@@ -243,10 +265,14 @@ class Stage2:
         so a batch's decoding isn't held up by one long clip."""
         for r, a in pairs:
             role = v(r, "metadata", "role")
+            dur = v(r, "technical", "duration_s") or 0
             clap_top = (v(r, "ml", "clap_category_top3") or [{}])[0]
             clap_vocal = clap_top.get("category") == "vocal" and clap_top.get("probability", 0) >= 0.4
-            if (role == "vocal" or clap_vocal) and (v(r, "technical", "duration_s") or 0) >= 0.4:
-                self._wq.append((r, a["a16"][: int(30 * 16000)], role == "vocal"))
+            clip = a["a16"][: int(30 * 16000)]
+            if (role == "vocal" or clap_vocal) and dur >= 0.4:
+                self._wq.append((r, clip, role == "vocal", False))
+            elif dur >= PROBE_MIN_S and not _from_names(r["metadata"].get("category")):
+                self._wq.append((r, clip, False, True))  # speech probe
 
     def _whisper_flush(self, counts, failures):
         todo = sorted(self._wq, key=lambda x: len(x[1]))
@@ -261,15 +287,20 @@ class Stage2:
             return
         for i in range(0, len(todo), 16):
             batch = todo[i:i + 16]
-            longest = max(len(c) for _, c, _ in batch) / 16000
+            longest = max(len(c) for _, c, _, _ in batch) / 16000
             try:
                 # ~4 tokens per second of singing is plenty; longer output is a repeat loop.
-                res = w.transcribe([c for _, c, _ in batch], max_new_tokens=min(96, int(16 + 5 * longest)))
+                res = w.transcribe([c for _, c, _, _ in batch], max_new_tokens=min(96, int(16 + 5 * longest)))
             except Exception as e:  # noqa: BLE001
                 failures["whisper"] += len(batch)
                 log(f"  Whisper batch failed: {type(e).__name__}: {e}")
                 continue
-            for (r, _, named_vocal), t in zip(batch, res):
+            for (r, clip, named_vocal, probe), t in zip(batch, res):
+                if probe:
+                    counts["speech_probe"] += 1
+                    if not is_speech(t, len(clip) / 16000):
+                        continue  # nothing recorded: a few words from a non-vocal sample are usually invented
+                    counts["speech"] += 1
                 if t["has_words"]:
                     conf, note = t["confidence"], None
                 elif t["vocables"]:
@@ -282,6 +313,9 @@ class Stage2:
                     note=note, whisper_raw=t["raw"][:200] if not t["has_words"] and t["raw"] else None)
                 counts["whisper"] += 1
                 counts["with_words"] += int(t["has_words"])
+                if probe:
+                    self._relabel_speech(r, t)
+                    continue
                 if t["has_words"] and not named_vocal and t["confidence"] >= 0.75 and t["words"] >= 3:
                     r.setdefault("review", []).append({
                         "field": "category", "stage2": True,
@@ -338,10 +372,48 @@ class Stage2:
             dk["confidence"] = round(1 - (1 - dk["confidence"]) * (1 - 0.3 * k["confidence"]), 4)
             dk.setdefault("camelot", camelot(dk["value"]))
 
+    def _relabel_speech(self, r: dict, t: dict) -> None:
+        """The probe heard clear speech in a sample whose category was CLAP's guess: make it a spoken vocal
+        one-shot. Tempo, key, root note, bars and transcribed MIDI make no sense for speech and are dropped,
+        unless they came from the names. The stage-1 sections are kept in 'stage2_relabel' for _reset."""
+        r["stage2_relabel"] = {k: copy.deepcopy(r.get(k)) for k in ("metadata", "loop", "pitch", "review")}
+        # Stage-1 doubts about category, tempo, key or root note are moot once it is known to be speech.
+        r["review"] = [it for it in r.get("review", []) if it.get("field") not in ("category", "type", "bpm", "key", "root_note", "bar_count", "swing_percent")]
+        meta = r["metadata"]
+        conf = round(min(0.9, t["confidence"]), 3)
+        src = "whisper:speech probe"
+        old = meta.get("category") or {}
+        meta["category"] = F("vocal", conf, src, alternatives=[{k: old.get(k) for k in ("value", "confidence", "source")}] if old else None,
+                             note=f"clear speech: {t['words']} words ({t['language']})")
+        meta["role"] = F("vocal", conf, "derived from category", note="drums / bass / melodic / vocal / fx")
+        meta["variant"] = F("spoken", conf, src)
+        if not _from_names(meta.get("type")):
+            meta["type"] = F("one-shot", 0.7, src, note="speech, not a loop")
+        if not _from_names(meta.get("bpm")):
+            meta.pop("bpm", None)
+        (r.get("ml") or {}).pop("genre", None)  # a music style for speech is noise (restored by _reset: stage-2 field)
+        for sec, drop in (("loop", ("bar_count", "swing_percent", "groove_template", "drum_transcription")),
+                          ("pitch", ("key", "root_note", "transcription", "key_from_transcription"))):
+            d = r.get(sec) or {}
+            for k in drop:
+                if k in d and not _from_names(d[k]):
+                    fld = d.pop(k)
+                    val = fld.get("value")
+                    midi = val.get("midi") if k in ("transcription", "drum_transcription") and isinstance(val, dict) else None
+                    if isinstance(midi, str):  # MIDI file written by this run for a sample that turned out to be speech
+                        (self.root / midi.replace("\\", "/")).unlink(missing_ok=True)
+            if sec in r and not r[sec]:
+                r.pop(sec)
+
     @staticmethod
     def _reset(r: dict) -> None:
         """Undo a previous stage-2 run on this record, so --redo gives the same result as a first run."""
-        r["review"] = [it for it in r.get("review", []) if not it.get("stage2")
+        for k, saved in (r.pop("stage2_relabel", None) or {}).items():
+            if saved is None:
+                r.pop(k, None)
+            else:
+                r[k] = saved
+        r["review"] =[it for it in r.get("review", []) if not it.get("stage2")
                        and "transcribed notes" not in it["reason"] and "whisper hears" not in it["reason"]]
         for sec, key in STAGE2_FIELDS:
             (r.get(sec) or {}).pop(key, None)

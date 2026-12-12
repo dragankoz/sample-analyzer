@@ -132,6 +132,14 @@ cross-family conflict goes to the review queue instead.
   MTG-Jamendo mood/theme and instruments for loops and one-shots ≥ 4 s
 - **MERT-v1-95M**: 768-d embedding (same window as CLAP)
 - **Whisper large-v3-turbo**: lyrics, language, word/vocable detection for vocal samples
+- **Speech probe** (Whisper again): samples ≥ 3 s whose category is CLAP's guess (not from names) and not vocal.
+  Clear speech (≥ 10 words, confidence ≥ 0.75, ≥ 0.4 words/s; thresholds from a dry run, in `stage2.py`) is
+  relabeled `category vocal / variant spoken / type one-shot`, keeps the transcript as lyrics, and loses its
+  DSP tempo, key, root note, bars, genre and transcribed MIDI. CLAP's guess stays in `category.alternatives`; the
+  stage-1 sections are saved in `stage2_relabel` so `--redo` starts clean. Old crackly speech recordings are what
+  CLAP gets wrong (it called the Great Speeches pack brass/woodwind/cymbal).
+- Whisper output matching subtitle credits ("Субтитры создавал DimaTorzok", "Продолжение следует...",
+  "Sous-titrage …") is treated as a hallucination (`whisper.CREDITS`).
 - **Basic Pitch**: MIDI for melodic/bass/vocal loops and chordal one-shots → `_analysis\midi\…\*.notes.mid`,
   plus a key from the notes that can confirm the decided key
 - **ADTOF**: drum MIDI + 16-step kick/snare/hi-hat pattern + four-on-the-floor for drum loops → `*.drums.mid`
@@ -178,6 +186,12 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
   `bit_depth: "lossy"`; encoder padding adds a few ms of leading silence and most encoders low-pass the top end,
   so silence/loop-point/bandwidth values describe the encoding. ID3 tags are not read (an idea: use title/genre).
   Other formats (FLAC, OGG, M4A) are not in `AUDIO_EXT` yet; FLAC/OGG would only need adding there.
+- The speech probe and the subtitle-credit filter were added after the full stage-2 run. Only "Great Speeches Of
+  The 20th Century" has been redone with them (68/68 relabeled). The rest of the library has ~32k probe candidates
+  (~1 h of Whisper) and 336 samples whose stored lyrics are subtitle-credit hallucinations; `stage2 --redo` on the
+  affected packs fixes both.
+- The probe runs at the end of a pack, after Basic Pitch and ADTOF, so speech still costs their time (166 s of
+  Basic Pitch on the speeches pack) and its MIDI is written, then deleted. Probing first would save that.
 - Packs analyzed before `MAX_ANALYSIS_S` went from 300 s to 120 s still have 300 s results for long files;
   redoing such a pack changes onset counts, md5 (of the analyzed part), CLAP window etc. for those files.
 - One EffNet batch failed in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2)),

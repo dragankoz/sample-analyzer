@@ -21,8 +21,12 @@ MAX_S = 30.0
 HALLUCINATIONS = {
     "thank you", "thank you.", "thanks for watching", "thanks for watching!", "thank you for watching",
     "you", "bye", "bye.", "so", "okay", "oh", "music", "subtitles by the amara.org community",
-    "please subscribe", "i'm sorry", "hmm", "uh", "um",
+    "please subscribe", "i'm sorry", "hmm", "uh", "um", "we'll be right back", "музыка", "музыка музыка",
 }
+# Subtitle credits from Whisper's training data, invented for music and noise in any language
+# ("Субтитры создавал DimaTorzok", "Редактор субтитров ...", "Продолжение следует...", "Sous-titrage ST' 501").
+CREDITS = re.compile(r"субтитр|редактор|корректор|продолжение следует|sous-titr|untertit|subtit|amara\.org|torzok",
+                     re.IGNORECASE)
 
 
 # Sung syllables without meaning: a riff of these is a wordless vocal, not lyrics.
@@ -84,7 +88,8 @@ class Whisper:
             text = _clean(raw)
             words = re.findall(r"[^\W\d_]+(?:'[^\W\d_]+)?", text)
             cr = len(text.encode()) / max(1, len(zlib.compress(text.encode()))) if text else 0.0
-            hallucination = text.lower().strip(" .!?,") in {h.strip(" .!?,") for h in HALLUCINATIONS}
+            hallucination = (text.lower().strip(" .!?,") in {h.strip(" .!?,") for h in HALLUCINATIONS}
+                             or bool(CREDITS.search(text)))
             # Split hyphenated syllables ("ba-da-da") too; non-Latin repeats like "だだだ" count as vocables.
             sylls = [s for w in words for s in w.lower().split("-") if s]
             latin = bool(re.search(r"[A-Za-z]", text))
