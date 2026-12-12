@@ -1,0 +1,183 @@
+# sample-analyzer
+
+The analysis half of a two-repo system that makes a ~137k-file sample library (`J:\Wav`) searchable from Claude.
+This repo (Python, runs in WSL2 Ubuntu-26.04 on the GPU) listens to every sample and writes what it finds
+into one `metadata.json` per pack. The other repo, **SampleIndex** (C#, Windows, `E:\Dev\SampleIndex`),
+drives the runs, builds the SQLite index and serves it to Claude over MCP. Read its `AGENTS.md` too.
+
+## Quick start
+
+Normally you don't run this repo directly: `SampleIndex.exe run` on Windows calls it through `wsl.exe`.
+
+```powershell
+# Windows: analyze packs that are new under J:\Wav (stage 1 + 2), then rebuild the index
+E:\Dev\SampleIndex\bin\publish\SampleIndex.exe run --stage2
+```
+
+Running it by hand inside WSL (`cd ~/sample-analyzer`):
+
+```bash
+.venv/bin/sa library --root /mnt/j/Wav                 # stage 1, every pack without metadata.json
+.venv/bin/sa pack "/mnt/j/Wav/Some Pack" --root /mnt/j/Wav   # stage 1, one pack (always redone)
+.venv-s2/bin/python -m sa.ml.stage2 --root /mnt/j/Wav   # stage 2, every pack whose metadata.json lacks stage 2
+.venv-s2/bin/python -m sa.ml.stage2 --only "Some Pack" --redo
+.venv/bin/sa file "/mnt/j/Wav/Some Pack/kick.wav"       # print one file's stage-1 record (debugging)
+```
+
+Then rebuild the index on Windows: `SampleIndex.exe index`. The index is not updated by this repo.
+
+## How the two repos fit together
+
+```
+J:\Wav\<pack>\...audio...          (library root; every top-level folder is a "pack")
+   │
+   ├─ SampleIndex rex      (Windows)  RX2 → WAV + slice info in J:\Wav\_analysis\rex\
+   ├─ sa (stage 1)         (WSL, this repo, .venv)     → J:\Wav\<pack>\metadata.json
+   │                                                     + _analysis\embeddings\<pack>\clap.npy
+   ├─ sa.ml.stage2         (WSL, this repo, .venv-s2)  → merges into metadata.json
+   │                                                     + _analysis\embeddings\<pack>\{effnet,mert}.npy
+   │                                                     + _analysis\midi\...\*.notes.mid / *.drums.mid
+   ├─ SampleIndex index    (Windows)  all metadata.json + embeddings → J:\Wav\samples.db
+   └─ SampleIndex serve    (Windows)  MCP server over samples.db  ← Claude desktop / Claude Code
+```
+
+- `SampleIndex run` = rex (if any .rx2) → stage 1 → stage 2 (with `--stage2`) → index. It calls this repo as
+  `wsl.exe -d Ubuntu-26.04 --cd ~/sample-analyzer -e env PYTHONUNBUFFERED=1 ... .venv/bin/sa ...`.
+- The contract between the repos is the `metadata.json` format (schema `sample-analyzer/1`, below) and the
+  embedding sidecars. Change either and you must update `E:\Dev\SampleIndex\Indexer.cs` to match.
+- Paths inside `metadata.json` are Windows-style and relative to the library root (`Pack\Sub\file.wav`),
+  so the index and MCP server can turn them into `J:\Wav\...` without knowing about WSL.
+- The MCP server embeds text queries with the CLAP *text* encoder exported to ONNX by
+  `scripts/export_clap_text.py` (see "CLAP text model" below). The audio embeddings it compares against are
+  made here by the same CLAP model, so the two must stay the same model and revision.
+
+## Files and locations
+
+| What | Where |
+|---|---|
+| This repo | `~/sample-analyzer` in WSL (`\\wsl.localhost\Ubuntu-26.04\home\dragan\sample-analyzer`) |
+| WSL distro | `Ubuntu-26.04`, WSL2, stored at `E:\WSL\Ubuntu-26.04`; GPU: RTX 4070 Laptop 8 GB, CUDA 13.2 |
+| Library root | `J:\Wav` = `/mnt/j/Wav` |
+| Per-pack output | `J:\Wav\<pack>\metadata.json` (the only file this tool writes inside pack folders) |
+| Everything else | `J:\Wav\_analysis\` — `embeddings\<pack>\{clap,effnet,mert}.npy` + `.ids.json`, `midi\` (transcribed MIDI, mirrors the pack tree), `rex\` (decoded RX2 from SampleIndex) |
+| Index | `J:\Wav\samples.db` (built by SampleIndex, ~3.8 GB) |
+| Stage-1 env | `.venv` (uv, `pyproject.toml` + `uv.lock`; torch from the cu132 index); entry point `.venv/bin/sa` |
+| Stage-2 env | `.venv-s2` (separate: its torch/transformers/basic-pitch pins conflict with stage 1); versions in `requirements-s2.txt` |
+| Local model weights | `models/essentia/*.pb|*.onnx` (Essentia, essentia.upf.edu/models), `models/adtof/*.pth` (ADTOF). Not in git; the `.json` model descriptions are. |
+| Hugging Face models | `~/.cache/huggingface/hub`: `laion/larger_clap_music_and_speech`, `m-a-p/MERT-v1-95M`, `openai/whisper-large-v3-turbo` |
+| Tools | `fpcalc` (chromaprint) from apt, `uv` at `~/.local/bin/uv` |
+
+### Code map
+
+| File | Role |
+|---|---|
+| `sa/cli.py` | `sa pack | library | file` (stage 1) |
+| `sa/pack.py` | `PackRunner`: file discovery, worker pool, CLAP batches on GPU, category decision, duplicates, MIDI linking, writes `metadata.json` atomically |
+| `sa/worker.py` | Per-file DSP analysis (runs in 16 spawned processes) |
+| `sa/dsp.py` | Signal analysis: loudness, envelope, timbre, tempo, key, pitch, loop checks |
+| `sa/names.py` | Parsing pack/folder/file names: category, BPM, key, genre, variant (`FAMILY` maps categories to roles) |
+| `sa/fields.py` | The `F(value, confidence, source, ...)` field format and `decide()` for merging candidates |
+| `sa/music.py` | Keys, Camelot codes, key relations |
+| `sa/midi.py` | Links MIDI files shipped in a pack to their loops |
+| `sa/chunks.py` | WAV/AIFF chunk reading (embedded tempo, root note, loop points, ACID/Apple loop data) |
+| `sa/ml/clap.py` | CLAP audio embeddings + zero-shot category/tags/mood |
+| `sa/ml/stage2.py` | Stage 2 driver (EffNet, MERT, Whisper, Basic Pitch, ADTOF) |
+| `sa/ml/effnet.py`, `mert_embed.py`, `whisper.py`, `transcribe.py` | Stage-2 model wrappers |
+| `sa/ml/adtof/`, `sa/ml/mert/` | Vendored third-party model code (ADTOF port, MERT `trust_remote_code` files) — reviewed, loaded locally |
+| `scripts/` | One-off checks and benchmarks; `export_clap_text.py` is the only one the other repo depends on |
+
+## Adding new samples / re-indexing
+
+1. Put each new pack in its own **top-level folder** under `J:\Wav` (subfolders inside it are fine).
+   Folders starting with `.` and `_analysis` are ignored; `__MACOSX` and `._*` files are skipped.
+2. On Windows: `SampleIndex.exe run --stage2`. Packs that already have `metadata.json` are skipped by
+   stage 1, packs that already list stage 2 are skipped by stage 2, and the index is rebuilt from scratch
+   at the end (~1 minute for the whole library; the MCP server can keep running: the database is swapped in atomically).
+3. Files added to an **existing** pack, or a pack you want redone: `SampleIndex.exe run --stage2 --pack "<folder>"`
+   (stage 1 always redoes named packs, which resets stage 2 for them). `--redo` without `--pack` redoes everything
+   (stage 1 for 250 packs is many hours; stage 2 alone took ~4.5 h).
+4. Check the log for `FAILED` and `failures` lines. The last full run used `--workers 12` (default 16) to
+   save memory; lower it if WSL runs out of RAM.
+
+RX2 files are decoded on Windows by `SampleIndex rex` (needs the REX Shared Library) before stage 1 sees them;
+`run` does that automatically.
+
+## The analysis
+
+### Stage 1 (`.venv`, `sa`) — every file
+CPU workers per file plus CLAP on the GPU. Per sample:
+
+- **file**: format, size, md5 of the audio data, RX2 origin
+- **technical**: duration, sample rate, bit depth, channels, LUFS, true/sample peak, RMS, crest factor,
+  leading/trailing silence, clipping, DC offset, stereo width/correlation, mono compatibility, bandwidth
+  cutoff (lowpassed?), click at the loop point
+- **envelope**: attack, decay, tail, sustain level, onset count, percussive vs tonal ratio
+- **timbre**: brightness, noisiness, rolloff, energy in 6 bands (sub … air), reverb and saturation estimates
+- **metadata**: type (loop / one-shot), category (kick, bass, pad, vocal, …), role (drums / bass / melodic /
+  vocal / fx), variant (e.g. open/closed hi-hat), BPM, genre from names
+- **loop**: bar count and whether it fits the BPM, swing, linked pack MIDI file
+- **pitch**: key (+ Camelot code), root note (note, MIDI number, cents, Hz)
+- **ml**: CLAP 512-d embedding (loudest 10 s window), CLAP zero-shot category top 3, tags, mood, chromaprint,
+  duplicates (identical audio, identical fingerprint, or CLAP cosine ≥ 0.985 with matching length)
+- **review**: reasons a human should check this sample (sources disagree confidently)
+
+Values come from several sources — embedded WAV/AIFF chunks, file/folder/pack names, DSP, CLAP — and are merged
+by `fields.decide()`. Name labels from the pack author usually win within the same family; a confident
+cross-family conflict goes to the review queue instead.
+
+### Stage 2 (`.venv-s2`, `python -m sa.ml.stage2`) — packs that finished stage 1
+- **Discogs-EffNet** (ONNX): 1280-d embedding for every sample; Discogs-400 genre/style for loops ≥ 1.5 s;
+  MTG-Jamendo mood/theme and instruments for loops and one-shots ≥ 4 s
+- **MERT-v1-95M**: 768-d embedding (same window as CLAP)
+- **Whisper large-v3-turbo**: lyrics, language, word/vocable detection for vocal samples
+- **Basic Pitch**: MIDI for melodic/bass/vocal loops and chordal one-shots → `_analysis\midi\…\*.notes.mid`,
+  plus a key from the notes that can confirm the decided key
+- **ADTOF**: drum MIDI + 16-step kick/snare/hi-hat pattern + four-on-the-floor for drum loops → `*.drums.mid`
+
+Stage 2 is undone and redone cleanly with `--redo` (`Stage2._reset`).
+
+### metadata.json format (schema `sample-analyzer/1`)
+Top level: `schema`, `generator`, `created`, `pack`, `path`, `about`, `stages_completed` ([1] or [1, 2]),
+`models`, `summary`, `review_queue`, `midi_files`, `samples`, and after stage 2 `stage2`.
+Each sample: `id` (hash of the relative path), `path`, `folder`, `filename`, then sections (`file`, `technical`,
+`envelope`, `timbre`, `metadata`, `loop`, `pitch`, `ml`, `vocal`) of **fields**:
+
+```json
+{"value": "A minor", "confidence": 0.82, "source": "filename", "alternatives": [...], "camelot": "8A"}
+```
+
+Conventions: notes use scientific pitch (MIDI 60 = C4; Ableton shows C3); keys use sharps; sources starting
+with `heuristic:` are rough; files that failed have `error` and no sections.
+
+## CLAP text model (for SampleIndex serve)
+`scripts/export_clap_text.py <outdir>` (run with `.venv-s2/bin/python`, needs `onnx`) exports the CLAP text
+encoder to ONNX plus the tokenizer files and 12 test cases. Output lives in
+`E:\Dev\SampleIndex\models\clap-text\` (`/mnt/e/Dev/SampleIndex/models/clap-text`). Re-run it only if the CLAP
+model or revision changes (current revision `195c3a3e68faebb3e2088b9a79e79b43ddbda76b`), then re-run stage 1
+on every pack so the audio embeddings match, and check with `SampleIndex serve --selftest`.
+
+## Working in this repo
+
+- **Scripts through PowerShell:** inline bash or Python passed via `wsl.exe` from PowerShell 5.1 gets mangled.
+  Write a script file (no BOM, LF) and run `wsl -d Ubuntu-26.04 --cd /home/dragan/sample-analyzer -e bash /mnt/c/...`
+  with `$env:WSL_UTF8="1"`.
+- **Rules agreed with the owner:** write nothing inside pack folders except `metadata.json`; everything else goes in
+  `J:\Wav\_analysis\`. Review third-party / `trust_remote_code` model code before running it; load PyTorch weights
+  with `weights_only=True`. Don't use `sudo` with a password (use `wsl -u root`). Don't change system settings,
+  `.wslconfig` or global configs without asking.
+- **Tests:** there is no test suite. Check changes on one or two packs (`sa pack ...`, `sa file ...`) and with
+  `scripts/check_db.py` after re-indexing; compare `summary` and `review_queue` before/after.
+- **Library state (2026-12-12):** 250 packs, 136,717 samples, all through stage 1 and 2; 408k embeddings;
+  19,544 review items.
+
+## Known issues and ideas
+
+- `sa pack/library --stage2` calls stage 2 from the stage-1 env, which lacks the stage-2 packages. Use
+  `python -m sa.ml.stage2` from `.venv-s2` (or `SampleIndex run --stage2`) instead; the flag should be removed.
+- One EffNet batch failed in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2)),
+  probably an odd channel/patch shape; not investigated.
+- Genre from the audio model agrees with genre from names only rarely (1,558 of 22,703 samples that had both);
+  SampleIndex prefers the names and filters the model's catch-all styles (`Genre.cs`).
+- Stage 1 is CPU-bound (~16 workers); stage 2 is GPU-bound and loads its 5 models lazily per run.
+- Ideas: incremental stage 1 for files added to an existing pack (now the whole pack is redone); a proper
+  test pack with expected values; use the review queue to tune the category/key rules.
