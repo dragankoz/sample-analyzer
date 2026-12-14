@@ -43,16 +43,17 @@ def _clean(text: str) -> str:
 
 
 class Whisper:
-    def __init__(self, device: str = "cuda"):
+    def __init__(self, device: str = "cuda", model_id: str = MODEL_ID):
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
         self.device = device
         self.dtype = torch.float16 if device == "cuda" else torch.float32
-        self.proc = WhisperProcessor.from_pretrained(MODEL_ID)
+        self.model_id = model_id
+        self.proc = WhisperProcessor.from_pretrained(model_id)
         try:
-            self.model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, dtype=self.dtype)
+            self.model = WhisperForConditionalGeneration.from_pretrained(model_id, dtype=self.dtype)
         except TypeError:
-            self.model = WhisperForConditionalGeneration.from_pretrained(MODEL_ID, torch_dtype=self.dtype)
+            self.model = WhisperForConditionalGeneration.from_pretrained(model_id, torch_dtype=self.dtype)
         self.model.to(device).eval()
         self.model.generation_config.max_length = None  # we set max_new_tokens; avoids a warning per batch
         self.special = set(self.proc.tokenizer.all_special_ids)

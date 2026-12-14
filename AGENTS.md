@@ -22,6 +22,7 @@ Running it by hand inside WSL (`cd ~/sample-analyzer`):
 .venv/bin/sa library --root /mnt/j/Wav --stage2         # stage 1, then stage 2 (run in .venv-s2 as a child process)
 .venv-s2/bin/python -m sa.ml.stage2 --root /mnt/j/Wav   # stage 2, every pack whose metadata.json lacks stage 2
 .venv-s2/bin/python -m sa.ml.stage2 --only "Some Pack" --redo
+.venv-s2/bin/python -m sa.ml.stage2 --redo --from "Some Pack"   # resume a stopped --redo: skips packs sorted before it
 .venv/bin/sa file "/mnt/j/Wav/Some Pack/kick.wav"       # print one file's stage-1 record (debugging)
 ```
 
@@ -177,8 +178,8 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
   `.wslconfig` or global configs without asking.
 - **Tests:** there is no test suite. Check changes on one or two packs (`sa pack ...`, `sa file ...`) and with
   `scripts/check_db.py` after re-indexing; compare `summary` and `review_queue` before/after.
-- **Library state (2026-12-12):** 250 packs, 136,717 samples, all through stage 1 and 2; 408k embeddings;
-  19,544 review items.
+- **Library state (2026-12-14):** 250 packs, 137,365 samples, all through stage 1 and 2 (stage 2 redone with the
+  speech probe); 410k embeddings; 19,510 review items.
 
 ## Known issues and ideas
 
@@ -186,16 +187,29 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
   `bit_depth: "lossy"`; encoder padding adds a few ms of leading silence and most encoders low-pass the top end,
   so silence/loop-point/bandwidth values describe the encoding. ID3 tags are not read (an idea: use title/genre).
   Other formats (FLAC, OGG, M4A) are not in `AUDIO_EXT` yet; FLAC/OGG would only need adding there.
-- The speech probe and the subtitle-credit filter were added after the full stage-2 run. Only "Great Speeches Of
-  The 20th Century" has been redone with them (68/68 relabeled). The rest of the library has ~32k probe candidates
-  (~1 h of Whisper) and 336 samples whose stored lyrics are subtitle-credit hallucinations; `stage2 --redo` on the
-  affected packs fixes both.
+- Stage 2 was redone on all 250 packs with the speech probe and the subtitle-credit filter (finished 2026-12-14;
+  logs in `E:\Dev\SampleIndex\logs\stage2-redo-*.log`). 1,181 samples in 39 packs are now `variant spoken`, and no
+  stored lyrics match `whisper.CREDITS` any more (336 did before).
+- The speech probe can't tell clear singing from speech: about 140 of those 1,181 are sung (Siren by Veela 52,
+  BestService_SpiritualVoices ~38, Vipzone Kate Lesing 29, the Mandy Jones demo songs 10, a few chants and vocoder
+  lines). Category `vocal` is right for them, but `variant spoken` and `type one-shot` are not: the Siren files are
+  128 BPM loops (their tempo from the names survives). An idea: relabel only when there is no stable pitch (Basic
+  Pitch notes, or CLAP singing vs speech), or not in packs whose names say vocals.
+- Two Whisper hallucinations are not in `whisper.CREDITS` yet: "ご視聴ありがとうございました" (Japanese "thanks for
+  watching", 41 samples) and "Hãy subscribe cho kênh Ghiền Mì Gõ …" (a Vietnamese YouTube outro, 7 samples), 23
+  packs in all. They are stored as lyrics, and 2 of them (an ambient FX and a café recording) were relabeled spoken.
+  Adding both to `CREDITS` and redoing those packs fixes it.
+- Stage 2 speed: Whisper ran ~6x slower when it shared the 8 GB card with the other models, so every other model is
+  unloaded before Whisper, Whisper batches 32 clips, and packs that are ≥ 80 % drums get no speech probe. A full
+  redo takes ~6 h with this code. Tried and rejected because they were slower or lost real vocals: a Whisper small
+  pre-filter (slower than turbo, whose decoder has 4 layers to small's 12, and it missed 10 of 39 non-English vocals
+  in BestService_SpiritualVoices) and skipping single drum samples (lost a sung vocal that CLAP took for a clap).
 - The probe runs at the end of a pack, after Basic Pitch and ADTOF, so speech still costs their time (166 s of
   Basic Pitch on the speeches pack) and its MIDI is written, then deleted. Probing first would save that.
 - Packs analyzed before `MAX_ANALYSIS_S` went from 300 s to 120 s still have 300 s results for long files;
   redoing such a pack changes onset counts, md5 (of the analyzed part), CLAP window etc. for those files.
-- One EffNet batch failed in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2)),
-  probably an odd channel/patch shape; not investigated.
+- One EffNet batch fails in "Ambient Grooves - Bill Laswell" (`ValueError` broadcasting (2,2) vs (1,2); 32
+  samples, again in the 2026-12-12 redo), probably an odd channel/patch shape; not investigated.
 - Genre from the audio model agrees with genre from names only rarely (1,558 of 22,703 samples that had both);
   SampleIndex prefers the names and filters the model's catch-all styles (`Genre.cs`).
 - Stage 1 is CPU-bound (~16 workers); stage 2 is GPU-bound and loads its 5 models lazily per run.

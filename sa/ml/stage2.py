@@ -14,7 +14,10 @@ Results are merged into each pack's metadata.json (written atomically); MIDI goe
 _analysis/midi/, embeddings to _analysis/embeddings/<pack>/{effnet,mert}.npy. A pack is skipped when its
 metadata.json already lists stage 2, unless --redo.
 
-Run: .venv-s2/bin/python -m sa.ml.stage2 [--root /mnt/j/Wav] [--only PACK ...] [--redo]
+Speed: every other model is unloaded before Whisper runs (on the 8 GB card Whisper ran ~6x slower squeezed in
+beside them), Whisper batches 32 clips, and packs that are 80 % drums get no speech probe.
+
+Run: .venv-s2/bin/python -m sa.ml.stage2 [--root /mnt/j/Wav] [--only PACK ...] [--redo] [--from PACK]
 """
 
 from __future__ import annotations
@@ -60,6 +63,15 @@ PROBE_MIN_S = 3.0
 SPEECH_MIN_WORDS = 10
 SPEECH_MIN_CONF = 0.75
 SPEECH_MIN_WPS = 0.4
+# Speed: a pack that is mostly drums is not probed at all. Not tried again: skipping single drum samples (a sung
+# vocal CLAP took for a clap was lost) and a Whisper small pre-filter (slower than turbo, whose decoder has 4 layers
+# to small's 12, and it missed 10 of 39 non-English vocals in BestService_SpiritualVoices).
+DRUM_PACK_SHARE = 0.8
+WHISPER_BATCH = 32
+
+
+def is_drum(rec: dict) -> bool:
+    return v(rec, "metadata", "role") == "drums" or v(rec, "metadata", "category") in DRUM_LOOP_CATS
 
 
 def _from_names(fld: dict | None) -> bool:
@@ -111,6 +123,21 @@ class Stage2:
             log(f"  loaded {name} in {time.time() - t:.0f}s")
         return self._m[name]
 
+    def unload(self, keep: tuple[str, ...] = ()) -> None:
+        """Free GPU memory: the 8 GB card cannot hold every model and still give Whisper room for its batches."""
+        gone = [k for k in self._m if k not in keep]
+        for k in gone:
+            del self._m[k]
+        if gone:
+            import gc
+            gc.collect()
+            try:
+                import torch
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except ImportError:
+                pass
+
     # ------------------------------------------------------------------ audio
     def audio_path(self, rec: dict) -> Path:
         rel = Path(rec["path"].replace("\\", "/"))
@@ -154,6 +181,10 @@ class Stage2:
         failures = Counter()
         self.timing = Counter()
         self._wq: list = []
+        drums = sum(is_drum(r) for r in recs)
+        self._drum_pack = bool(recs) and drums / len(recs) >= DRUM_PACK_SHARE
+        if self._drum_pack:
+            log(f"  {drums}/{len(recs)} samples are drums: no speech probe for this pack")
 
         with ThreadPoolExecutor(4) as io_pool:
             chunks = [recs[i:i + CHUNK] for i in range(0, len(recs), CHUNK)]
@@ -175,9 +206,9 @@ class Stage2:
                 done = min((ci + 1) * CHUNK, len(recs))
                 if done % 128 == 0 or done == len(recs):
                     log(f"  {done}/{len(recs)} samples  {done / (time.time() - t0):.1f}/s")
-        t = time.time()
+        self.unload()  # Whisper gets the whole card; the other models reload in ~5 s for the next pack
         self._whisper_flush(counts, failures)
-        self.timing["whisper"] += time.time() - t
+        self.unload()
 
         review = [{"id": r["id"], "path": r["path"], **item} for r in data["samples"] for item in r.get("review", [])]
         data["review_queue"] = review
@@ -271,22 +302,25 @@ class Stage2:
             clip = a["a16"][: int(30 * 16000)]
             if (role == "vocal" or clap_vocal) and dur >= 0.4:
                 self._wq.append((r, clip, role == "vocal", False))
-            elif dur >= PROBE_MIN_S and not _from_names(r["metadata"].get("category")):
+            elif (dur >= PROBE_MIN_S and not _from_names(r["metadata"].get("category"))
+                  and not self._drum_pack):
                 self._wq.append((r, clip, False, True))  # speech probe
 
     def _whisper_flush(self, counts, failures):
         todo = sorted(self._wq, key=lambda x: len(x[1]))
         self._wq = []
+        counts["speech_probe"] += sum(1 for x in todo if x[3])
         if not todo:
             return
+        t0 = time.time()
         try:
             w = self.model("whisper")
         except Exception as e:  # noqa: BLE001
             failures["whisper"] += len(todo)
             log(f"  Whisper failed to load: {type(e).__name__}: {e}")
             return
-        for i in range(0, len(todo), 16):
-            batch = todo[i:i + 16]
+        for i in range(0, len(todo), WHISPER_BATCH):
+            batch = todo[i:i + WHISPER_BATCH]
             longest = max(len(c) for _, c, _, _ in batch) / 16000
             try:
                 # ~4 tokens per second of singing is plenty; longer output is a repeat loop.
@@ -297,7 +331,6 @@ class Stage2:
                 continue
             for (r, clip, named_vocal, probe), t in zip(batch, res):
                 if probe:
-                    counts["speech_probe"] += 1
                     if not is_speech(t, len(clip) / 16000):
                         continue  # nothing recorded: a few words from a non-vocal sample are usually invented
                     counts["speech"] += 1
@@ -320,6 +353,7 @@ class Stage2:
                     r.setdefault("review", []).append({
                         "field": "category", "stage2": True,
                         "reason": f"category: decided {v(r, 'metadata', 'category')!r} but whisper hears words: {t['text'][:80]!r}"})
+        self.timing["whisper"] += time.time() - t0
 
     def _basic_pitch(self, pairs, pack_dir, counts, failures):
         todo = []
@@ -481,11 +515,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", default="/mnt/j/Wav")
     ap.add_argument("--only", nargs="*", help="pack folder names")
     ap.add_argument("--redo", action="store_true")
+    ap.add_argument("--from", dest="start", metavar="PACK", help="resume: skip the packs sorted before this one")
     a = ap.parse_args(argv)
     root = Path(a.root)
     packs = sorted(d for d in root.iterdir() if d.is_dir() and d.name != ANALYSIS_DIR and not d.name.startswith("."))
     if a.only:
         packs = [d for d in packs if d.name in set(a.only)]
+    if a.start:
+        names = [d.name for d in packs]
+        if a.start not in names:
+            ap.error(f"--from: no pack folder named {a.start!r}")
+        packs = packs[names.index(a.start):]
     s2 = Stage2(root)
     failed = 0
     t0 = time.time()
