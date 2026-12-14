@@ -53,11 +53,21 @@ J:\Wav\<pack>\...audio...          (library root; every top-level folder is a "p
   `scripts/export_clap_text.py` (see "CLAP text model" below). The audio embeddings it compares against are
   made here by the same CLAP model, so the two must stay the same model and revision.
 
+## Searching the results (MCP server)
+
+This repo has no server. SampleIndex serves the index to Claude as the **sample-library** MCP server
+(`SampleIndex.exe serve`, registered in the Claude desktop app and Claude Code). Its tools: `library_overview`,
+`search_samples` (filters + words), `describe_sound` (text → CLAP), `similar_samples` (CLAP / EffNet / MERT
+neighbours), `get_sample`, `list_packs`, `run_sql`. Ask Claude things like "124 BPM house drum loops that are four
+on the floor", "a warm detuned analog pad", "10 samples that sound like `<path>` from other packs". Registration,
+all filters and more examples are in SampleIndex's `AGENTS.md`. What the tools can filter on is whatever this repo
+writes, so a new analysis field only becomes searchable once `Indexer.cs` maps it to a column.
+
 ## Files and locations
 
 | What | Where |
 |---|---|
-| This repo | `~/sample-analyzer` in WSL (`\\wsl.localhost\Ubuntu-26.04\home\dragan\sample-analyzer`) |
+| This repo | `~/sample-analyzer` in WSL (`\\wsl.localhost\Ubuntu-26.04\home\dragan\sample-analyzer`), GitHub `dragankoz/sample-analyzer` (private), branch `main` |
 | WSL distro | `Ubuntu-26.04`, WSL2, stored at `E:\WSL\Ubuntu-26.04`; GPU: RTX 4070 Laptop 8 GB, CUDA 13.2 |
 | Library root | `J:\Wav` = `/mnt/j/Wav` |
 | Per-pack output | `J:\Wav\<pack>\metadata.json` (the only file this tool writes inside pack folders) |
@@ -86,7 +96,30 @@ J:\Wav\<pack>\...audio...          (library root; every top-level folder is a "p
 | `sa/ml/stage2.py` | Stage 2 driver (EffNet, MERT, Whisper, Basic Pitch, ADTOF) |
 | `sa/ml/effnet.py`, `mert_embed.py`, `whisper.py`, `transcribe.py` | Stage-2 model wrappers |
 | `sa/ml/adtof/`, `sa/ml/mert/` | Vendored third-party model code (ADTOF port, MERT `trust_remote_code` files) — reviewed, loaded locally |
-| `scripts/` | One-off checks and benchmarks; `export_clap_text.py` is the only one the other repo depends on |
+| `scripts/` | One-off checks and benchmarks (below); `export_clap_text.py` is the only one the other repo depends on |
+
+| Script | Use |
+|---|---|
+| `export_clap_text.py` | CLAP text encoder → ONNX for `SampleIndex serve` (see "CLAP text model") |
+| `check_db.py` | Sanity-check `samples.db` with the kinds of queries the MCP server runs |
+| `inspect_pack.py` | Digest of one pack's `metadata.json`: summary, review reasons, per-folder decisions |
+| `check_effnet.py` | ONNX EffNet pipeline vs Essentia's reference TensorFlow model |
+| `try_files.py`, `try_clap.py`, `debug_pitch.py` | Quick checks of the CPU worker, CLAP labels, pitch detection |
+| `bench_whisper.py`, `io_bench.py`, `pool_bench.py`, `profile_worker.py` | Speed measurements used to tune batch sizes and workers |
+
+### Rebuilding the environments
+Both venvs were made with uv 0.13 and Python 3.14 (`.python-version`).
+
+- `.venv`: `uv sync` (from `pyproject.toml` + `uv.lock`; torch comes from the PyTorch cu132 index configured there).
+- `.venv-s2`: `uv venv .venv-s2`, then `uv pip install --python .venv-s2/bin/python -r requirements-s2.txt
+  --extra-index-url https://download.pytorch.org/whl/cu132` (the list pins `torch==2.15.0+cu132`,
+  `transformers==5.27.0`, `essentia-tensorflow`, `basic-pitch==0.4.0`, `librosa==1.0.1`, `onnxruntime-gpu`).
+  These commands are a reconstruction, not re-tested from scratch.
+- Weights not in git: Essentia models (`.pb` / `.onnx`, names in `models/essentia/*.json`) from
+  essentia.upf.edu/models, ADTOF weights (`models/adtof/adtof_frame_rnn_pytorch_weights.pth`) from
+  github.com/xavriley/ADTOF-pytorch (CC BY-NC-SA 4.0); Hugging Face models download into `~/.cache/huggingface`
+  on first use.
+- `fpcalc` (Chromaprint) from apt, installed as root (`wsl -u root apt install libchromaprint-tools`).
 
 ## Adding new samples / re-indexing
 
