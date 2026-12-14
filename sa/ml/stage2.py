@@ -5,7 +5,9 @@
   * MERT-v1-95M (GPU): 768-d music embedding for every sample.
   * Whisper large-v3-turbo (GPU): words + language for vocal samples. It also probes samples of 3 s or more whose
     category came from CLAP, not names: clear speech (old recordings CLAP takes for brass, film quotes) is relabeled
-    as a spoken vocal one-shot, and its tempo, key and transcribed MIDI are dropped (see _relabel_speech).
+    as a spoken vocal one-shot, and its tempo, key and transcribed MIDI are dropped (see _relabel_speech). Clear
+    words that CLAP hears as singing only make the sample a vocal; it keeps its type, tempo, key and MIDI
+    (see _relabel_sung).
   * Basic Pitch (ONNX): MIDI transcription of melodic, bass and vocal loops and chordal one-shots,
     with a key estimate from the notes that is cross-checked against the decided key.
   * ADTOF (GPU): drum MIDI + a one-bar 16th-step pattern for drum loops.
@@ -68,6 +70,17 @@ SPEECH_MIN_WPS = 0.4
 # to small's 12, and it missed 10 of 39 non-English vocals in BestService_SpiritualVoices).
 DRUM_PACK_SHARE = 0.8
 WHISPER_BATCH = 32
+# Singing vs speech. The word thresholds above also pass clear singing in vocal packs whose category CLAP got wrong
+# (it called them lead, guitar or clap). CLAP's zero-shot singing-vs-speaking probability on the stored stage-1
+# embedding tells them apart: on the 1,181 samples the first full redo relabeled spoken, >= 0.5 caught 135 of 138
+# sung ones and 29 of 988 speech ones, mostly speech over a music bed, for which keeping the music fields is fine.
+# Not used: also requiring steady pitch (pyin, >= 70 % of voiced frames on held notes) removed 18 of those 29 but
+# lost 5 sung ones and costs ~1 s per hit.
+SING_PROMPTS = ("a person singing", "a singer singing a song", "a woman singing a melody", "a man singing",
+                "a choir singing", "a vocal melody sung with lyrics")
+SPEAK_PROMPTS = ("a person speaking", "a man talking", "a woman talking", "dialogue from a movie", "a speech",
+                 "a radio announcer speaking")
+SUNG_MIN = 0.5
 
 
 def is_drum(rec: dict) -> bool:
@@ -102,6 +115,9 @@ class Stage2:
         self.analysis = root / ANALYSIS_DIR
         self.device = device
         self._m: dict = {}
+        self._sing_text = None  # (prompt embeddings, logit scale), made on first use
+        self._pack = ""
+        self._clap = None  # this pack's stage-1 CLAP vectors, loaded on first use
 
     def model(self, name: str):
         if name not in self._m:
@@ -181,6 +197,7 @@ class Stage2:
         failures = Counter()
         self.timing = Counter()
         self._wq: list = []
+        self._pack, self._clap = pack_dir.name, None
         drums = sum(is_drum(r) for r in recs)
         self._drum_pack = bool(recs) and drums / len(recs) >= DRUM_PACK_SHARE
         if self._drum_pack:
@@ -330,10 +347,12 @@ class Stage2:
                 log(f"  Whisper batch failed: {type(e).__name__}: {e}")
                 continue
             for (r, clip, named_vocal, probe), t in zip(batch, res):
+                sung = None
                 if probe:
                     if not is_speech(t, len(clip) / 16000):
                         continue  # nothing recorded: a few words from a non-vocal sample are usually invented
-                    counts["speech"] += 1
+                    sung = self._sung_prob(r)
+                    counts["sung" if sung is not None and sung >= SUNG_MIN else "speech"] += 1
                 if t["has_words"]:
                     conf, note = t["confidence"], None
                 elif t["vocables"]:
@@ -347,7 +366,10 @@ class Stage2:
                 counts["whisper"] += 1
                 counts["with_words"] += int(t["has_words"])
                 if probe:
-                    self._relabel_speech(r, t)
+                    if sung is not None and sung >= SUNG_MIN:
+                        self._relabel_sung(r, t, sung)
+                    else:
+                        self._relabel_speech(r, t, sung)
                     continue
                 if t["has_words"] and not named_vocal and t["confidence"] >= 0.75 and t["words"] >= 3:
                     r.setdefault("review", []).append({
@@ -406,7 +428,61 @@ class Stage2:
             dk["confidence"] = round(1 - (1 - dk["confidence"]) * (1 - 0.3 * k["confidence"]), 4)
             dk.setdefault("camelot", camelot(dk["value"]))
 
-    def _relabel_speech(self, r: dict, t: dict) -> None:
+    def _sing_speak_text(self) -> tuple[np.ndarray, float]:
+        """CLAP text embeddings of SING_PROMPTS + SPEAK_PROMPTS and the logit scale (CPU, once per process)."""
+        if self._sing_text is None:
+            import torch
+            from transformers import ClapModel, ClapProcessor
+
+            from .clap import MODEL_ID as CLAP_ID
+            t0 = time.time()
+            proc = ClapProcessor.from_pretrained(CLAP_ID)
+            clap = ClapModel.from_pretrained(CLAP_ID).eval()
+            with torch.no_grad():
+                e = clap.get_text_features(**proc(text=list(SING_PROMPTS + SPEAK_PROMPTS), return_tensors="pt",
+                                                  padding=True))
+                e = e.pooler_output if hasattr(e, "pooler_output") else e
+                txt = torch.nn.functional.normalize(e.float(), dim=-1).numpy()
+            scale = float(clap.logit_scale_a.detach().exp()) if hasattr(clap, "logit_scale_a") else 30.0
+            self._sing_text = (txt, scale)
+            log(f"  loaded clap text prompts in {time.time() - t0:.0f}s")
+        return self._sing_text
+
+    def _sung_prob(self, r: dict) -> float | None:
+        """CLAP's zero-shot probability that the sample is singing rather than speech, from its stored stage-1
+        embedding (the loudest 10 s). None if the pack has no CLAP embedding for it."""
+        if self._clap is None:
+            d = self.analysis / "embeddings" / self._pack
+            try:
+                ids = json.loads((d / "clap.ids.json").read_text(encoding="utf-8"))["ids"]
+                self._clap = ({sid: i for i, sid in enumerate(ids)}, np.load(d / "clap.npy"))
+            except (OSError, ValueError, KeyError) as e:
+                log(f"  no CLAP embeddings for the singing check: {type(e).__name__}: {e}")
+                self._clap = ({}, None)
+        idx, mat = self._clap
+        i = idx.get(r["id"])
+        if i is None or mat is None:
+            return None
+        txt, scale = self._sing_speak_text()
+        logits = scale * (txt @ mat[i].astype(np.float32))
+        p = np.exp(logits - logits.max())
+        return float(p[:len(SING_PROMPTS)].sum() / p.sum())
+
+    def _relabel_sung(self, r: dict, t: dict, sung: float) -> None:
+        """The probe heard clear words and CLAP hears singing: a vocal whose category CLAP got wrong (it takes
+        sung vocals for lead, guitar or clap). Only category and role change; type, tempo, key and MIDI are music
+        and stay. The stage-1 sections are kept in 'stage2_relabel' for _reset."""
+        r["stage2_relabel"] = {k: copy.deepcopy(r.get(k)) for k in ("metadata", "review")}
+        r["review"] = [it for it in r.get("review", []) if it.get("field") != "category"]
+        meta = r["metadata"]
+        conf = round(min(0.9, t["confidence"]), 3)
+        old = meta.get("category") or {}
+        meta["category"] = F("vocal", conf, "whisper + clap: sung",
+                             alternatives=[{k: old.get(k) for k in ("value", "confidence", "source")}] if old else None,
+                             note=f"clear singing: {t['words']} words ({t['language']}), CLAP singing {sung:.2f}")
+        meta["role"] = F("vocal", conf, "derived from category", note="drums / bass / melodic / vocal / fx")
+
+    def _relabel_speech(self, r: dict, t: dict, sung: float | None = None) -> None:
         """The probe heard clear speech in a sample whose category was CLAP's guess: make it a spoken vocal
         one-shot. Tempo, key, root note, bars and transcribed MIDI make no sense for speech and are dropped,
         unless they came from the names. The stage-1 sections are kept in 'stage2_relabel' for _reset."""
@@ -418,7 +494,8 @@ class Stage2:
         src = "whisper:speech probe"
         old = meta.get("category") or {}
         meta["category"] = F("vocal", conf, src, alternatives=[{k: old.get(k) for k in ("value", "confidence", "source")}] if old else None,
-                             note=f"clear speech: {t['words']} words ({t['language']})")
+                             note=f"clear speech: {t['words']} words ({t['language']})"
+                                  + (f", CLAP singing {sung:.2f}" if sung is not None else ""))
         meta["role"] = F("vocal", conf, "derived from category", note="drums / bass / melodic / vocal / fx")
         meta["variant"] = F("spoken", conf, src)
         if not _from_names(meta.get("type")):

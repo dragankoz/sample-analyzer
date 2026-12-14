@@ -139,8 +139,15 @@ cross-family conflict goes to the review queue instead.
   DSP tempo, key, root note, bars, genre and transcribed MIDI. CLAP's guess stays in `category.alternatives`; the
   stage-1 sections are saved in `stage2_relabel` so `--redo` starts clean. Old crackly speech recordings are what
   CLAP gets wrong (it called the Great Speeches pack brass/woodwind/cymbal).
-- Whisper output matching subtitle credits ("Субтитры создавал DimaTorzok", "Продолжение следует...",
-  "Sous-titrage …") is treated as a hallucination (`whisper.CREDITS`).
+- **Singing check** for the probe's hits: clear words are often singing that CLAP took for lead, guitar or clap.
+  CLAP's zero-shot "singing" vs "speaking" probability on the stored stage-1 embedding (`SING_PROMPTS` /
+  `SPEAK_PROMPTS`, ≥ `SUNG_MIN` 0.5) decides. Singing only becomes `category vocal` (source
+  `whisper + clap: sung`) and keeps its type, tempo, key, MIDI and genre; speech gets the relabel above. The
+  category note shows the CLAP value either way. CLAP's text tower is loaded once per run, on the CPU, at the
+  first probe hit.
+- Whisper output matching subtitle credits or video outros ("Субтитры создавал DimaTorzok", "Продолжение
+  следует...", "Sous-titrage …", "ご視聴ありがとうございました", "Hãy subscribe cho kênh Ghiền Mì Gõ …") is treated as
+  a hallucination (`whisper.CREDITS`).
 - **Basic Pitch**: MIDI for melodic/bass/vocal loops and chordal one-shots → `_analysis\midi\…\*.notes.mid`,
   plus a key from the notes that can confirm the decided key
 - **ADTOF**: drum MIDI + 16-step kick/snare/hi-hat pattern + four-on-the-floor for drum loops → `*.drums.mid`
@@ -179,7 +186,7 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
 - **Tests:** there is no test suite. Check changes on one or two packs (`sa pack ...`, `sa file ...`) and with
   `scripts/check_db.py` after re-indexing; compare `summary` and `review_queue` before/after.
 - **Library state (2026-12-14):** 250 packs, 137,365 samples, all through stage 1 and 2 (stage 2 redone with the
-  speech probe); 410k embeddings; 19,510 review items.
+  speech probe and singing check); 410k embeddings; 19,531 review items; 11,006 samples with lyrics.
 
 ## Known issues and ideas
 
@@ -188,17 +195,17 @@ on every pack so the audio embeddings match, and check with `SampleIndex serve -
   so silence/loop-point/bandwidth values describe the encoding. ID3 tags are not read (an idea: use title/genre).
   Other formats (FLAC, OGG, M4A) are not in `AUDIO_EXT` yet; FLAC/OGG would only need adding there.
 - Stage 2 was redone on all 250 packs with the speech probe and the subtitle-credit filter (finished 2026-12-14;
-  logs in `E:\Dev\SampleIndex\logs\stage2-redo-*.log`). 1,181 samples in 39 packs are now `variant spoken`, and no
-  stored lyrics match `whisper.CREDITS` any more (336 did before).
-- The speech probe can't tell clear singing from speech: about 140 of those 1,181 are sung (Siren by Veela 52,
-  BestService_SpiritualVoices ~38, Vipzone Kate Lesing 29, the Mandy Jones demo songs 10, a few chants and vocoder
-  lines). Category `vocal` is right for them, but `variant spoken` and `type one-shot` are not: the Siren files are
-  128 BPM loops (their tempo from the names survives). An idea: relabel only when there is no stable pitch (Basic
-  Pitch notes, or CLAP singing vs speech), or not in packs whose names say vocals.
-- Two Whisper hallucinations are not in `whisper.CREDITS` yet: "ご視聴ありがとうございました" (Japanese "thanks for
-  watching", 41 samples) and "Hãy subscribe cho kênh Ghiền Mì Gõ …" (a Vietnamese YouTube outro, 7 samples), 23
-  packs in all. They are stored as lyrics, and 2 of them (an ambient FX and a café recording) were relabeled spoken.
-  Adding both to `CREDITS` and redoing those packs fixes it.
+  logs in `E:\Dev\SampleIndex\logs\stage2-redo-*.log`), then on the 40 affected packs again with the singing check
+  and two more `CREDITS` phrases (`stage2-redo-20261214-1151.log` and `-1155.log`, 1.7 h). Result: 991 samples in
+  30 packs are `variant spoken`; 188 in 21 packs are sung (`category.source` `whisper + clap: sung`: Siren by Veela
+  52, all 128 BPM loops again; BestService_SpiritualVoices 39; Vipzone Kate Lesing 29; Vocal Bytes 3 20; Mandy
+  Jones 10); no stored lyrics match `whisper.CREDITS` (336 + 48 did before).
+- The singing check still calls about 30 speech samples sung, mostly speech over a music bed (VoiceFusions1 18, the
+  Star Trek intro in Voice Snippets & FX, Great Speeches CD4 track 01) or shouted (a football fan, a Latin MC). They
+  stay `vocal` with their DSP tempo/key instead of `spoken`. Vocal Bytes 3's 40 s tracks mix sung hooks and shouts,
+  so either label fits. Requiring steady pitch as well would remove ~18 of them but lose ~5 sung ones (see the
+  comment at `SUNG_MIN` in `stage2.py`).
+- Sung samples keep stage 1's type: Kate Lesing's phrases are one-shots, as stage 1 decided before the probe.
 - Stage 2 speed: Whisper ran ~6x slower when it shared the 8 GB card with the other models, so every other model is
   unloaded before Whisper, Whisper batches 32 clips, and packs that are ≥ 80 % drums get no speech probe. A full
   redo takes ~6 h with this code. Tried and rejected because they were slower or lost real vocals: a Whisper small

@@ -23,10 +23,11 @@ HALLUCINATIONS = {
     "you", "bye", "bye.", "so", "okay", "oh", "music", "subtitles by the amara.org community",
     "please subscribe", "i'm sorry", "hmm", "uh", "um", "we'll be right back", "музыка", "музыка музыка",
 }
-# Subtitle credits from Whisper's training data, invented for music and noise in any language
-# ("Субтитры создавал DimaTorzok", "Редактор субтитров ...", "Продолжение следует...", "Sous-titrage ST' 501").
-CREDITS = re.compile(r"субтитр|редактор|корректор|продолжение следует|sous-titr|untertit|subtit|amara\.org|torzok",
-                     re.IGNORECASE)
+# Subtitle credits and video outros from Whisper's training data, invented for music and noise in any language
+# ("Субтитры создавал DimaTorzok", "Редактор субтитров ...", "Продолжение следует...", "Sous-titrage ST' 501",
+# "ご視聴ありがとうございました" = thanks for watching, "Hãy subscribe cho kênh Ghiền Mì Gõ ..." = a YouTube outro).
+CREDITS = re.compile(r"субтитр|редактор|корректор|продолжение следует|sous-titr|untertit|subtit|amara\.org|torzok"
+                     r"|ご視聴|チャンネル登録|字幕|ghiền mì gõ|subscribe cho kênh", re.IGNORECASE)
 
 
 # Sung syllables without meaning: a riff of these is a wordless vocal, not lyrics.
